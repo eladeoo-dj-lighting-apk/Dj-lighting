@@ -1,0 +1,513 @@
+package com.djlighting
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import kotlin.math.max
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+class MainActivity : Activity() {
+    private val colors = listOf(
+        0xFFFF3B70.toInt(),
+        0xFF31D9FF.toInt(),
+        0xFFB36BFF.toInt(),
+        0xFFFFD84D.toInt()
+    )
+    private val colorNames = listOf("PINK", "CYAN", "VIOLET", "GOLD")
+    private lateinit var stage: LightStageView
+    private lateinit var syncButton: Button
+    private lateinit var flashButton: Button
+    private lateinit var status: TextView
+    private var selectedColor = 0
+    private var selectedMode = LightMode.SPOTS
+    private var syncEnabled = false
+    private var flashEnabled = false
+    private var torchCameraId: String? = null
+    private var torchOn = false
+    private var audioMeter: AudioMeter? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val strobePulse = object : Runnable {
+        override fun run() {
+            if (!flashEnabled || syncEnabled) return
+            pulseTorch()
+            handler.postDelayed(this, 250L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = 0xFF090B14.toInt()
+        window.navigationBarColor = 0xFF090B14.toInt()
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(16))
+            setBackgroundColor(0xFF090B14.toInt())
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(root)
+        }
+
+        root.addView(label("DJ LIGHTING", 26, 0xFFFFFFFF.toInt(), true))
+        root.addView(label("Turn the room into your dance floor", 14, 0xFF9BA3B8.toInt()))
+        stage = LightStageView(this).apply {
+            setColor(colors[selectedColor])
+            setMode(selectedMode)
+        }
+        root.addView(stage, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(260)
+        ).apply { topMargin = dp(18); bottomMargin = dp(18) })
+
+        root.addView(sectionTitle("LIGHT STYLE"))
+        val modeRow = row()
+        LightMode.entries.forEach { mode ->
+            val button = Button(this).apply {
+                text = mode.title
+                isAllCaps = false
+                setOnClickListener {
+                    selectedMode = mode
+                    stage.setMode(mode)
+                    updateModeButtons()
+                    if (mode == LightMode.STROBE) enableFlash(true)
+                }
+            }
+            modeButtons[mode] = button
+            modeRow.addView(button, weightedParams())
+        }
+        root.addView(modeRow)
+        updateModeButtons()
+
+        root.addView(sectionTitle("COLOR", top = 14))
+        val colorRow = row()
+        colors.indices.forEach { index ->
+            val button = Button(this).apply {
+                text = colorNames[index]
+                isAllCaps = false
+                setOnClickListener {
+                    selectedColor = index
+                    stage.setColor(colors[index])
+                    updateColorButtons()
+                }
+            }
+            colorButtons.add(button)
+            colorRow.addView(button, weightedParams())
+        }
+        root.addView(colorRow)
+        updateColorButtons()
+
+        root.addView(sectionTitle("MUSIC SYNC", top = 18))
+        root.addView(label(
+            "Listens through your microphone and reacts to the beat. Keep the phone near the speaker.",
+            13, 0xFF9BA3B8.toInt()
+        ))
+        syncButton = Button(this).apply {
+            text = "START MUSIC SYNC"
+            isAllCaps = false
+            setOnClickListener { toggleSync() }
+        }
+        root.addView(syncButton, fullWidthParams(top = 8))
+
+        root.addView(sectionTitle("PHONE FLASH", top = 18))
+        root.addView(label(
+            "Uses your camera flash. Strobe is limited to 4 flashes per second. Flashing lights may trigger seizures; do not use around people who are photosensitive.",
+            13, 0xFFFFC56B.toInt()
+        ))
+        flashButton = Button(this).apply {
+            text = "ENABLE FLASH STROBE"
+            isAllCaps = false
+            setOnClickListener { enableFlash(!flashEnabled) }
+        }
+        root.addView(flashButton, fullWidthParams(top = 8))
+
+        status = label("READY  •  Choose a style and start the lights", 13, 0xFF9BA3B8.toInt())
+        root.addView(status, fullWidthParams(top = 12))
+        setContentView(scroll)
+    }
+
+    private val modeButtons = mutableMapOf<LightMode, Button>()
+    private val colorButtons = mutableListOf<Button>()
+
+    private fun toggleSync() {
+        if (syncEnabled) {
+            stopSync()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO)
+        } else {
+            startSync()
+        }
+    }
+
+    private fun startSync() {
+        if (syncEnabled) return
+        try {
+            val meter = AudioMeter(
+                onLevel = { level ->
+                    runOnUiThread {
+                        if (syncEnabled) stage.setAudioLevel(level)
+                    }
+                },
+                onBeat = {
+                    runOnUiThread {
+                        if (syncEnabled) {
+                            stage.flashBeat()
+                            if (flashEnabled) pulseTorch()
+                        }
+                    }
+                },
+                onError = { error ->
+                    runOnUiThread {
+                        if (syncEnabled) {
+                            stopSync()
+                            Toast.makeText(
+                                this, "Music sync stopped: ${error.message ?: "microphone error"}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            )
+            audioMeter = meter
+            meter.start()
+            syncEnabled = true
+            syncButton.text = "STOP MUSIC SYNC"
+            status.text = "LISTENING  •  Music sync is active"
+            if (flashEnabled) handler.removeCallbacks(strobePulse)
+        } catch (error: Exception) {
+            audioMeter?.stop()
+            audioMeter = null
+            Toast.makeText(this, "Microphone could not start: ${error.message ?: "unavailable"}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun stopSync() {
+        syncEnabled = false
+        audioMeter?.stop()
+        audioMeter = null
+        syncButton.text = "START MUSIC SYNC"
+        stage.setAudioLevel(0f)
+        if (flashEnabled) handler.post(strobePulse)
+        status.text = "READY  •  Choose a style and start the lights"
+    }
+
+    private fun enableFlash(enabled: Boolean) {
+        if (enabled == flashEnabled) return
+        if (enabled && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA)
+            return
+        }
+        if (enabled) {
+            try {
+                val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                torchCameraId = manager.cameraIdList.firstOrNull { id ->
+                    manager.getCameraCharacteristics(id)
+                        .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                }
+                if (torchCameraId == null) {
+                    Toast.makeText(this, "This device has no camera flash", Toast.LENGTH_LONG).show()
+                    return
+                }
+                flashEnabled = true
+                flashButton.text = "STOP FLASH STROBE"
+                if (!syncEnabled) handler.post(strobePulse)
+                status.text = "FLASH STROBE ON  •  Tap to stop"
+            } catch (error: Exception) {
+                Toast.makeText(this, "Could not access the camera flash: ${error.message ?: "unavailable"}", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            flashEnabled = false
+            handler.removeCallbacks(strobePulse)
+            setTorch(false)
+            flashButton.text = "ENABLE FLASH STROBE"
+            if (selectedMode == LightMode.STROBE) {
+                selectedMode = LightMode.SPOTS
+                stage.setMode(selectedMode)
+                updateModeButtons()
+            }
+            status.text = if (syncEnabled) "LISTENING  •  Music sync is active" else "READY  •  Choose a style and start the lights"
+        }
+    }
+
+    private fun pulseTorch() {
+        if (!flashEnabled) return
+        setTorch(true)
+        handler.postDelayed({ setTorch(false) }, 100L)
+    }
+
+    private fun setTorch(on: Boolean) {
+        val id = torchCameraId ?: return
+        if (torchOn == on) return
+        try {
+            (getSystemService(Context.CAMERA_SERVICE) as CameraManager).setTorchMode(id, on)
+            torchOn = on
+        } catch (error: Exception) {
+            Toast.makeText(this, "Flashlight error: ${error.message ?: "unavailable"}", Toast.LENGTH_SHORT).show()
+            enableFlash(false)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        when (requestCode) {
+            REQUEST_AUDIO -> if (granted) startSync() else
+                Toast.makeText(this, "Microphone permission is needed for music sync", Toast.LENGTH_LONG).show()
+            REQUEST_CAMERA -> if (granted) enableFlash(true) else
+                Toast.makeText(this, "Camera permission is needed to use the phone flash", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(strobePulse)
+        setTorch(false)
+        if (syncEnabled) {
+            syncEnabled = false
+            audioMeter?.stop()
+            audioMeter = null
+            stage.setAudioLevel(0f)
+            if (::syncButton.isInitialized) syncButton.text = "START MUSIC SYNC"
+        }
+        if (flashEnabled) {
+            flashEnabled = false
+            if (::flashButton.isInitialized) flashButton.text = "ENABLE FLASH STROBE"
+        }
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        audioMeter?.stop()
+        setTorch(false)
+        super.onDestroy()
+    }
+
+    private fun updateModeButtons() {
+        modeButtons.forEach { (mode, button) ->
+            button.setBackgroundColor(if (mode == selectedMode) 0xFF7C4DFF.toInt() else 0xFF202438.toInt())
+            button.setTextColor(0xFFFFFFFF.toInt())
+        }
+    }
+
+    private fun updateColorButtons() {
+        colorButtons.forEachIndexed { index, button ->
+            button.setBackgroundColor(colors[index])
+            button.setTextColor(0xFFFFFFFF.toInt())
+            button.alpha = if (index == selectedColor) 1f else 0.58f
+        }
+    }
+
+    private fun sectionTitle(text: String, top: Int = 0) = label(text, 13, 0xFFE0E4F0.toInt(), true).apply {
+        setPadding(0, dp(top), 0, dp(4))
+    }
+
+    private fun label(text: String, size: Int, color: Int, bold: Boolean = false) =
+        TextView(this).apply {
+            this.text = text
+            textSize = size.toFloat()
+            setTextColor(color)
+            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+
+    private fun row() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
+    private fun weightedParams() = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+        marginEnd = dp(4)
+    }
+
+    private fun fullWidthParams(top: Int = 0) = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+    ).apply { topMargin = dp(top) }
+
+    private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private const val REQUEST_AUDIO = 10
+        private const val REQUEST_CAMERA = 11
+    }
+}
+
+private enum class LightMode(val title: String) {
+    SPOTS("Spots"),
+    BEAMS("Beams"),
+    STROBE("Strobe")
+}
+
+private class AudioMeter(
+    private val onLevel: (Float) -> Unit,
+    private val onBeat: () -> Unit,
+    private val onError: (Exception) -> Unit
+) {
+    @Volatile private var running = false
+    private var recorder: AudioRecord? = null
+    private var worker: Thread? = null
+
+    fun start() {
+        val sampleRate = 44100
+        val minimum = AudioRecord.getMinBufferSize(
+            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minimum <= 0) error("Audio recording is not supported")
+        val audio = AudioRecord(
+            MediaRecorder.AudioSource.MIC, sampleRate, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT, max(minimum, 4096)
+        )
+        if (audio.state != AudioRecord.STATE_INITIALIZED) {
+            audio.release()
+            error("Audio recorder did not initialize")
+        }
+        recorder = audio
+        audio.startRecording()
+        running = true
+        worker = Thread({
+            val buffer = ShortArray(max(minimum / 2, 2048))
+            var average = 0.015f
+            var previous = 0f
+            var lastBeat = 0L
+            try {
+                while (running) {
+                    val count = audio.read(buffer, 0, buffer.size)
+                    if (count < 0) error("Audio input read failed ($count)")
+                    if (count == 0) continue
+                    var sum = 0.0
+                    for (i in 0 until count) {
+                        val sample = buffer[i] / 32768.0
+                        sum += sample * sample
+                    }
+                    val rms = sqrt(sum / count).toFloat()
+                    average = average * 0.94f + rms * 0.06f
+                    onLevel((rms * 7f).coerceIn(0f, 1f))
+                    val now = System.currentTimeMillis()
+                    if (rms > max(0.045f, average * 1.65f) && rms > previous * 1.25f && now - lastBeat > 260L) {
+                        lastBeat = now
+                        onBeat()
+                    }
+                    previous = rms
+                }
+            } catch (error: Exception) {
+                if (running) {
+                    running = false
+                    onError(error)
+                }
+            }
+        }, "dj-light-audio-meter").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        running = false
+        try {
+            recorder?.stop()
+        } catch (_: IllegalStateException) {
+        }
+        worker?.join(500)
+        recorder?.release()
+        recorder = null
+        worker = null
+    }
+}
+
+private class LightStageView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var color = 0xFFFF3B70.toInt()
+    private var mode = LightMode.SPOTS
+    private var level = 0f
+    private var beatUntil = 0L
+
+    init {
+        setBackgroundColor(0xFF111525.toInt())
+    }
+
+    fun setColor(value: Int) {
+        color = value
+        invalidate()
+    }
+
+    fun setMode(value: LightMode) {
+        mode = value
+        invalidate()
+    }
+
+    fun setAudioLevel(value: Float) {
+        level = value
+        invalidate()
+    }
+
+    fun flashBeat() {
+        beatUntil = System.currentTimeMillis() + 100L
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val time = System.currentTimeMillis()
+        canvas.drawColor(0xFF111525.toInt())
+        val energy = if (time < beatUntil) 1f else max(0.16f, level)
+        if (mode == LightMode.STROBE && time < beatUntil) {
+            canvas.drawColor(color)
+        }
+        for (i in 0..3) {
+            val phase = time / 1100.0 + i * 1.57
+            val x = w * (0.18f + i * 0.21f) + sin(phase).toFloat() * w * 0.09f
+            paint.color = color
+            paint.alpha = (28 + 74 * energy).toInt().coerceIn(0, 130)
+            paint.style = Paint.Style.FILL
+            when (mode) {
+                LightMode.SPOTS -> {
+                    val radius = w * (0.12f + (i % 2) * 0.04f)
+                    paint.shader = RadialGradient(
+                        x, h * 0.72f, radius,
+                        intArrayOf(color and 0x00FFFFFF or (0xB0000000.toInt()), color and 0x00FFFFFF),
+                        null, Shader.TileMode.CLAMP
+                    )
+                    canvas.drawOval(x - radius, h * 0.58f, x + radius, h * 0.86f, paint)
+                    paint.shader = null
+                }
+                LightMode.BEAMS, LightMode.STROBE -> {
+                    val sway = sin(phase * 0.8).toFloat() * w * 0.16f
+                    val path = Path().apply {
+                        moveTo(x - 5f, 0f)
+                        lineTo(x + sway - w * 0.12f, h)
+                        lineTo(x + sway + w * 0.12f, h)
+                        lineTo(x + 5f, 0f)
+                        close()
+                    }
+                    paint.alpha = (24 + 62 * energy).toInt().coerceIn(0, 110)
+                    canvas.drawPath(path, paint)
+                    paint.alpha = (75 + 75 * energy).toInt().coerceIn(0, 180)
+                    canvas.drawCircle(x + sway, h * 0.83f, w * 0.045f, paint)
+                }
+            }
+        }
+        if (level > 0.12f && mode != LightMode.STROBE) beatUntil = time + 90
+        postInvalidateDelayed(33L)
+    }
+}
