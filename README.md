@@ -4,8 +4,10 @@ DJ Lighting turns an Android phone into a simple party-light display. Choose
 colored dance-floor spots, sweeping beams, or a strobe; music sync uses the
 microphone to react to nearby music. Fullscreen beams include eight colors,
 per-beam random colors, a continuously cycling rainbow, and a manual
-single-flash control. The optional phone-flash strobe follows detected beats
-while music sync is on.
+single-flash control. With music sync on, six beams randomly switch on each
+detected beat, beam movement follows the estimated BPM, and colored shapes
+light up across the floor. The optional phone-flash strobe follows detected
+beats while music sync is on.
 
 The app visualizes the effects on the phone screen; it does not control
 external DMX, Bluetooth, or Wi-Fi lighting equipment. Music sync listens to

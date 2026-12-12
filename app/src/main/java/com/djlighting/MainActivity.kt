@@ -200,10 +200,20 @@ class MainActivity : Activity() {
                         }
                     }
                 },
-                onBeat = {
+                onBeat = { bpm ->
                     runOnUiThread {
-                        if (syncEnabled && (flashEnabled || selectedMode == LightMode.STROBE)) {
-                            triggerStrobePulse(requireFlash = flashEnabled)
+                        if (syncEnabled) {
+                            val activeMask = randomBeamMask()
+                            stage.setBpm(bpm)
+                            stage.onMusicBeat(activeMask)
+                            if (stage !== mainStage) {
+                                mainStage.setBpm(bpm)
+                                mainStage.onMusicBeat(activeMask)
+                            }
+                            status.text = "LISTENING  •  ${bpm.toInt()} BPM"
+                            if (flashEnabled || selectedMode == LightMode.STROBE) {
+                                triggerStrobePulse(requireFlash = flashEnabled)
+                            }
                         }
                     }
                 },
@@ -390,6 +400,16 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun randomBeamMask(): Int {
+        var mask = (0 until BEAM_COUNT).fold(0) { result, index ->
+            if (kotlin.random.Random.nextBoolean()) result or (1 shl index) else result
+        }
+        while (Integer.bitCount(mask) < 2) {
+            mask = mask or (1 shl kotlin.random.Random.nextInt(BEAM_COUNT))
+        }
+        return mask
+    }
+
     private fun showFullscreenBeams() {
         selectedMode = LightMode.BEAMS
         stage.setMode(selectedMode)
@@ -530,6 +550,7 @@ class MainActivity : Activity() {
         private const val REQUEST_CAMERA = 11
         private const val REQUEST_CAMERA_MANUAL = 12
         private const val FLASH_INTERVAL_MS = 500L
+        private const val BEAM_COUNT = 6
     }
 }
 
@@ -541,7 +562,7 @@ private enum class LightMode(val title: String) {
 
 private class AudioMeter(
     private val onLevel: (Float) -> Unit,
-    private val onBeat: () -> Unit,
+    private val onBeat: (Float) -> Unit,
     private val onError: (Exception) -> Unit
 ) {
     @Volatile private var running = false
@@ -570,6 +591,7 @@ private class AudioMeter(
             var average = 0.015f
             var previous = 0f
             var lastBeat = 0L
+            var bpm = 120f
             try {
                 while (running) {
                     val count = audio.read(buffer, 0, buffer.size)
@@ -585,8 +607,13 @@ private class AudioMeter(
                     onLevel((rms * 7f).coerceIn(0f, 1f))
                     val now = System.currentTimeMillis()
                     if (rms > max(0.045f, average * 1.65f) && rms > previous * 1.25f && now - lastBeat > 260L) {
+                        val interval = now - lastBeat
+                        if (lastBeat != 0L && interval in 300L..1500L) {
+                            val detectedBpm = (60_000f / interval).coerceIn(60f, 180f)
+                            bpm = bpm * 0.7f + detectedBpm * 0.3f
+                        }
                         lastBeat = now
-                        onBeat()
+                        onBeat(bpm)
                     }
                     previous = rms
                 }
@@ -616,6 +643,10 @@ private class AudioMeter(
 }
 
 private class LightStageView(context: Context, private val palette: List<Int>) : View(context) {
+    private companion object {
+        const val BEAM_COUNT = 6
+    }
+
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var color = 0xFFFF3B70.toInt()
     private var mode = LightMode.SPOTS
@@ -623,7 +654,9 @@ private class LightStageView(context: Context, private val palette: List<Int>) :
     private var beatUntil = 0L
     private var randomColors = false
     private var rainbow = false
-    private val beamColors = IntArray(4) { color }
+    private var bpm = 120f
+    private val beamColors = IntArray(BEAM_COUNT) { color }
+    private val beamActive = BooleanArray(BEAM_COUNT) { true }
 
     init {
         setBackgroundColor(0xFF111525.toInt())
@@ -671,6 +704,18 @@ private class LightStageView(context: Context, private val palette: List<Int>) :
         invalidate()
     }
 
+    fun setBpm(value: Float) {
+        bpm = value.coerceIn(60f, 180f)
+    }
+
+    fun onMusicBeat(activeMask: Int) {
+        for (index in beamActive.indices) {
+            beamActive[index] = activeMask and (1 shl index) != 0
+        }
+        beatUntil = System.currentTimeMillis() + 120L
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
@@ -687,10 +732,14 @@ private class LightStageView(context: Context, private val palette: List<Int>) :
         if (mode == LightMode.STROBE && time < beatUntil) {
             canvas.drawColor(color)
         }
-        for (i in 0..3) {
+        val beatPeriod = 60_000f / bpm
+        val movementPhase = time / beatPeriod * (Math.PI.toFloat() / 2f)
+        for (i in beamColors.indices) {
+            if (!beamActive[i]) continue
             val beamColor = rainbowColors?.get(i) ?: if (randomColors) beamColors[i] else color
-            val phase = time / 1100.0 + i * 1.57
-            val x = w * (0.18f + i * 0.21f) + sin(phase).toFloat() * w * 0.09f
+            val phase = movementPhase + i * 1.05f
+            val baseX = w * (i + 1f) / (BEAM_COUNT + 1f)
+            val x = baseX + sin(phase).toFloat() * w * 0.055f
             paint.color = beamColor
             paint.alpha = (28 + 74 * energy).toInt().coerceIn(0, 130)
             paint.style = Paint.Style.FILL
@@ -706,22 +755,62 @@ private class LightStageView(context: Context, private val palette: List<Int>) :
                     paint.shader = null
                 }
                 LightMode.BEAMS, LightMode.STROBE -> {
-                    val sway = sin(phase * 0.8).toFloat() * w * 0.16f
+                    val sway = sin(phase).toFloat() * w * 0.11f
                     val path = Path().apply {
-                        moveTo(x - 5f, 0f)
-                        lineTo(x + sway - w * 0.12f, h)
-                        lineTo(x + sway + w * 0.12f, h)
-                        lineTo(x + 5f, 0f)
+                        moveTo(x - 4f, 0f)
+                        lineTo(x + sway - w * 0.075f, h * 0.84f)
+                        lineTo(x + sway + w * 0.075f, h * 0.84f)
+                        lineTo(x + 4f, 0f)
                         close()
                     }
                     paint.alpha = (24 + 62 * energy).toInt().coerceIn(0, 110)
                     canvas.drawPath(path, paint)
                     paint.alpha = (75 + 75 * energy).toInt().coerceIn(0, 180)
-                    canvas.drawCircle(x + sway, h * 0.83f, w * 0.045f, paint)
+                    canvas.drawCircle(x + sway, h * 0.82f, w * 0.035f, paint)
                 }
             }
         }
+        drawDanceFloor(canvas, w, h, energy, rainbowColors)
         if (level > 0.12f && mode != LightMode.STROBE) beatUntil = time + 90
         postInvalidateDelayed(33L)
+    }
+
+    private fun drawDanceFloor(canvas: Canvas, width: Float, height: Float, energy: Float, rainbowColors: IntArray?) {
+        val floorTop = height * 0.86f
+        paint.shader = null
+        paint.style = Paint.Style.FILL
+        for (index in 0 until 5) {
+            val beamIndex = (index + 1) % BEAM_COUNT
+            if (!beamActive[beamIndex]) continue
+            val floorColor = rainbowColors?.get(beamIndex)
+                ?: if (randomColors) beamColors[beamIndex] else color
+            val x = width * (0.12f + index * 0.19f)
+            val y = floorTop + (index % 2) * height * 0.045f
+            val radius = width * (0.022f + if (index % 2 == 0) 0.006f else 0f)
+            paint.color = floorColor
+            paint.alpha = (55 + 90 * energy).toInt().coerceIn(0, 170)
+            when (index % 3) {
+                0 -> canvas.drawCircle(x, y, radius, paint)
+                1 -> {
+                    val diamond = Path().apply {
+                        moveTo(x, y - radius)
+                        lineTo(x + radius, y)
+                        lineTo(x, y + radius)
+                        lineTo(x - radius, y)
+                        close()
+                    }
+                    canvas.drawPath(diamond, paint)
+                }
+                else -> {
+                    val triangle = Path().apply {
+                        moveTo(x, y - radius)
+                        lineTo(x + radius, y + radius)
+                        lineTo(x - radius, y + radius)
+                        close()
+                    }
+                    canvas.drawPath(triangle, paint)
+                }
+            }
+        }
     }
 }
