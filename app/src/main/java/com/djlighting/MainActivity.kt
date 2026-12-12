@@ -2,12 +2,14 @@ package com.djlighting
 
 import android.Manifest
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.Color
 import android.graphics.Shader
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -17,8 +19,13 @@ import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -32,10 +39,15 @@ class MainActivity : Activity() {
         0xFFFF3B70.toInt(),
         0xFF31D9FF.toInt(),
         0xFFB36BFF.toInt(),
-        0xFFFFD84D.toInt()
+        0xFFFFD84D.toInt(),
+        0xFF42E695.toInt(),
+        0xFFFF8A3D.toInt(),
+        0xFF547BFF.toInt(),
+        0xFFFF72D2.toInt()
     )
-    private val colorNames = listOf("PINK", "CYAN", "VIOLET", "GOLD")
+    private val colorNames = listOf("PINK", "CYAN", "VIOLET", "GOLD", "MINT", "ORANGE", "BLUE", "ROSE")
     private lateinit var stage: LightStageView
+    private lateinit var mainStage: LightStageView
     private lateinit var syncButton: Button
     private lateinit var flashButton: Button
     private lateinit var status: TextView
@@ -45,13 +57,16 @@ class MainActivity : Activity() {
     private var flashEnabled = false
     private var torchCameraId: String? = null
     private var torchOn = false
+    private var lastStrobePulseAt = Long.MIN_VALUE
+    private var manualFlashPending = false
+    private var audioLevel = 0f
     private var audioMeter: AudioMeter? = null
     private val handler = Handler(Looper.getMainLooper())
     private val strobePulse = object : Runnable {
         override fun run() {
             if (!flashEnabled || syncEnabled) return
-            pulseTorch()
-            handler.postDelayed(this, 250L)
+            triggerStrobePulse(requireFlash = true)
+            handler.postDelayed(this, FLASH_INTERVAL_MS)
         }
     }
 
@@ -72,10 +87,11 @@ class MainActivity : Activity() {
 
         root.addView(label("DJ LIGHTING", 26, 0xFFFFFFFF.toInt(), true))
         root.addView(label("Turn the room into your dance floor", 14, 0xFF9BA3B8.toInt()))
-        stage = LightStageView(this).apply {
+        stage = LightStageView(this, colors).apply {
             setColor(colors[selectedColor])
             setMode(selectedMode)
         }
+        mainStage = stage
         root.addView(stage, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(260)
         ).apply { topMargin = dp(18); bottomMargin = dp(18) })
@@ -98,6 +114,12 @@ class MainActivity : Activity() {
         }
         root.addView(modeRow)
         updateModeButtons()
+        val fullscreenButton = Button(this).apply {
+            text = "OPEN FULLSCREEN BEAMS"
+            isAllCaps = false
+            setOnClickListener { showFullscreenBeams() }
+        }
+        root.addView(fullscreenButton, fullWidthParams(top = 8))
 
         root.addView(sectionTitle("COLOR", top = 14))
         val colorRow = row()
@@ -108,13 +130,17 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     selectedColor = index
                     stage.setColor(colors[index])
+                    stage.useSingleColor()
                     updateColorButtons()
                 }
             }
             colorButtons.add(button)
             colorRow.addView(button, weightedParams())
         }
-        root.addView(colorRow)
+        root.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(colorRow)
+        })
         updateColorButtons()
 
         root.addView(sectionTitle("MUSIC SYNC", top = 18))
@@ -131,7 +157,7 @@ class MainActivity : Activity() {
 
         root.addView(sectionTitle("PHONE FLASH", top = 18))
         root.addView(label(
-            "Uses your camera flash. Strobe is limited to 4 flashes per second. Flashing lights may trigger seizures; do not use around people who are photosensitive.",
+            "Uses your camera flash. Strobe is limited to 2 flashes per second. Flashing lights may trigger seizures; do not use around people who are photosensitive.",
             13, 0xFFFFC56B.toInt()
         ))
         flashButton = Button(this).apply {
@@ -167,14 +193,17 @@ class MainActivity : Activity() {
             val meter = AudioMeter(
                 onLevel = { level ->
                     runOnUiThread {
-                        if (syncEnabled) stage.setAudioLevel(level)
+                        if (syncEnabled) {
+                            audioLevel = level
+                            stage.setAudioLevel(level)
+                            if (stage !== mainStage) mainStage.setAudioLevel(level)
+                        }
                     }
                 },
                 onBeat = {
                     runOnUiThread {
-                        if (syncEnabled) {
-                            stage.flashBeat()
-                            if (flashEnabled) pulseTorch()
+                        if (syncEnabled && (flashEnabled || selectedMode == LightMode.STROBE)) {
+                            triggerStrobePulse(requireFlash = flashEnabled)
                         }
                     }
                 },
@@ -208,7 +237,9 @@ class MainActivity : Activity() {
         audioMeter?.stop()
         audioMeter = null
         syncButton.text = "START MUSIC SYNC"
+        audioLevel = 0f
         stage.setAudioLevel(0f)
+        mainStage.setAudioLevel(0f)
         if (flashEnabled) handler.post(strobePulse)
         status.text = "READY  •  Choose a style and start the lights"
     }
@@ -221,13 +252,7 @@ class MainActivity : Activity() {
         }
         if (enabled) {
             try {
-                val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                torchCameraId = manager.cameraIdList.firstOrNull { id ->
-                    manager.getCameraCharacteristics(id)
-                        .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                }
-                if (torchCameraId == null) {
-                    Toast.makeText(this, "This device has no camera flash", Toast.LENGTH_LONG).show()
+                if (!prepareCameraFlash()) {
                     return
                 }
                 flashEnabled = true
@@ -251,10 +276,45 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun pulseTorch() {
-        if (!flashEnabled) return
+    private fun triggerStrobePulse(requireFlash: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (lastStrobePulseAt != Long.MIN_VALUE && now - lastStrobePulseAt < FLASH_INTERVAL_MS) return
+        lastStrobePulseAt = now
+        stage.flashBeat()
+        if (!requireFlash) return
+        if (!prepareCameraFlash()) {
+            if (flashEnabled) enableFlash(false)
+            return
+        }
         setTorch(true)
         handler.postDelayed({ setTorch(false) }, 100L)
+    }
+
+    private fun flashOnce() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            manualFlashPending = true
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA_MANUAL)
+            return
+        }
+        triggerStrobePulse(requireFlash = true)
+    }
+
+    private fun prepareCameraFlash(): Boolean {
+        if (torchCameraId != null) return true
+        return try {
+            val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            torchCameraId = manager.cameraIdList.firstOrNull { id ->
+                manager.getCameraCharacteristics(id)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+            if (torchCameraId == null) {
+                Toast.makeText(this, "This device has no camera flash", Toast.LENGTH_LONG).show()
+                false
+            } else true
+        } catch (error: Exception) {
+            Toast.makeText(this, "Could not access the camera flash: ${error.message ?: "unavailable"}", Toast.LENGTH_LONG).show()
+            false
+        }
     }
 
     private fun setTorch(on: Boolean) {
@@ -279,6 +339,13 @@ class MainActivity : Activity() {
                 Toast.makeText(this, "Microphone permission is needed for music sync", Toast.LENGTH_LONG).show()
             REQUEST_CAMERA -> if (granted) enableFlash(true) else
                 Toast.makeText(this, "Camera permission is needed to use the phone flash", Toast.LENGTH_LONG).show()
+            REQUEST_CAMERA_MANUAL -> {
+                val wasPending = manualFlashPending
+                manualFlashPending = false
+                if (granted && wasPending) flashOnce() else if (!granted) {
+                    Toast.makeText(this, "Camera permission is needed for a manual flash", Toast.LENGTH_LONG).show()
+                }
+            }
         }
     }
 
@@ -289,7 +356,9 @@ class MainActivity : Activity() {
             syncEnabled = false
             audioMeter?.stop()
             audioMeter = null
+            audioLevel = 0f
             stage.setAudioLevel(0f)
+            mainStage.setAudioLevel(0f)
             if (::syncButton.isInitialized) syncButton.text = "START MUSIC SYNC"
         }
         if (flashEnabled) {
@@ -321,6 +390,117 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showFullscreenBeams() {
+        selectedMode = LightMode.BEAMS
+        stage.setMode(selectedMode)
+        mainStage.setMode(selectedMode)
+        updateModeButtons()
+
+        val fullscreenStage = LightStageView(this, colors).apply {
+            setColor(colors[selectedColor])
+            setMode(LightMode.BEAMS)
+            setAudioLevel(if (syncEnabled) audioLevel else 0f)
+        }
+        stage = fullscreenStage
+
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(0xFF080A12.toInt())
+            addView(fullscreenStage, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+            ))
+        }
+        val controls = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(18))
+            setBackgroundColor(0xD9181B29.toInt())
+        }
+        val colorScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val fullscreenColors = row()
+        colors.indices.forEach { index ->
+            val button = Button(this).apply {
+                text = colorNames[index]
+                isAllCaps = false
+                setBackgroundColor(colors[index])
+                setTextColor(Color.WHITE)
+                setOnClickListener {
+                    selectedColor = index
+                    fullscreenStage.setColor(colors[index])
+                    mainStage.setColor(colors[index])
+                    fullscreenStage.useSingleColor()
+                    mainStage.useSingleColor()
+                    updateColorButtons()
+                }
+            }
+            fullscreenColors.addView(button, LinearLayout.LayoutParams(dp(96), dp(48)).apply {
+                marginEnd = dp(6)
+            })
+        }
+        colorScroll.addView(fullscreenColors)
+        controls.addView(colorScroll)
+
+        val actions = row().apply { setPadding(0, dp(6), 0, 0) }
+        val randomButton = Button(this).apply {
+            text = "RANDOM"
+            isAllCaps = false
+            setOnClickListener {
+                fullscreenStage.enableRandomColors()
+                mainStage.enableRandomColors()
+            }
+        }
+        val rainbowButton = Button(this).apply {
+            text = "RAINBOW: OFF"
+            isAllCaps = false
+            setOnClickListener {
+                val enabled = fullscreenStage.toggleRainbow()
+                mainStage.toggleRainbow()
+                text = if (enabled) "RAINBOW: ON" else "RAINBOW: OFF"
+            }
+        }
+        val flashOnceButton = Button(this).apply {
+            text = "STROBE ONCE"
+            isAllCaps = false
+            setOnClickListener { flashOnce() }
+        }
+        actions.addView(randomButton, weightedParams())
+        actions.addView(rainbowButton, weightedParams())
+        actions.addView(flashOnceButton, weightedParams())
+        controls.addView(actions)
+        frame.addView(controls, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ))
+
+        val closeButton = Button(this).apply {
+            text = "EXIT"
+            isAllCaps = false
+            setOnClickListener { dialog.dismiss() }
+        }
+        frame.addView(closeButton, FrameLayout.LayoutParams(dp(88), dp(48), Gravity.TOP or Gravity.END).apply {
+            topMargin = dp(18)
+            marginEnd = dp(12)
+        })
+        dialog.setContentView(frame)
+        dialog.setOnDismissListener {
+            stage = mainStage
+            mainStage.setAudioLevel(if (syncEnabled) audioLevel else 0f)
+        }
+        dialog.show()
+        dialog.window?.setLayout(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT
+        )
+        dialog.window?.decorView?.systemUiVisibility =
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+    }
+
     private fun sectionTitle(text: String, top: Int = 0) = label(text, 13, 0xFFE0E4F0.toInt(), true).apply {
         setPadding(0, dp(top), 0, dp(4))
     }
@@ -348,6 +528,8 @@ class MainActivity : Activity() {
     companion object {
         private const val REQUEST_AUDIO = 10
         private const val REQUEST_CAMERA = 11
+        private const val REQUEST_CAMERA_MANUAL = 12
+        private const val FLASH_INTERVAL_MS = 500L
     }
 }
 
@@ -433,12 +615,15 @@ private class AudioMeter(
     }
 }
 
-private class LightStageView(context: Context) : View(context) {
+private class LightStageView(context: Context, private val palette: List<Int>) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var color = 0xFFFF3B70.toInt()
     private var mode = LightMode.SPOTS
     private var level = 0f
     private var beatUntil = 0L
+    private var randomColors = false
+    private var rainbow = false
+    private val beamColors = IntArray(4) { color }
 
     init {
         setBackgroundColor(0xFF111525.toInt())
@@ -446,7 +631,29 @@ private class LightStageView(context: Context) : View(context) {
 
     fun setColor(value: Int) {
         color = value
+        beamColors.fill(value)
         invalidate()
+    }
+
+    fun useSingleColor() {
+        randomColors = false
+        rainbow = false
+        beamColors.fill(color)
+        invalidate()
+    }
+
+    fun enableRandomColors() {
+        rainbow = false
+        randomColors = true
+        for (i in beamColors.indices) beamColors[i] = palette.random()
+        invalidate()
+    }
+
+    fun toggleRainbow(): Boolean {
+        rainbow = !rainbow
+        randomColors = false
+        invalidate()
+        return rainbow
     }
 
     fun setMode(value: LightMode) {
@@ -471,13 +678,20 @@ private class LightStageView(context: Context) : View(context) {
         val time = System.currentTimeMillis()
         canvas.drawColor(0xFF111525.toInt())
         val energy = if (time < beatUntil) 1f else max(0.16f, level)
+        val rainbowColors = if (rainbow) IntArray(beamColors.size) { index ->
+            Color.HSVToColor(floatArrayOf(
+                ((time / 18L + index * 75L) % 360L).toFloat(),
+                0.88f, 1f
+            ))
+        } else null
         if (mode == LightMode.STROBE && time < beatUntil) {
             canvas.drawColor(color)
         }
         for (i in 0..3) {
+            val beamColor = rainbowColors?.get(i) ?: if (randomColors) beamColors[i] else color
             val phase = time / 1100.0 + i * 1.57
             val x = w * (0.18f + i * 0.21f) + sin(phase).toFloat() * w * 0.09f
-            paint.color = color
+            paint.color = beamColor
             paint.alpha = (28 + 74 * energy).toInt().coerceIn(0, 130)
             paint.style = Paint.Style.FILL
             when (mode) {
@@ -485,7 +699,7 @@ private class LightStageView(context: Context) : View(context) {
                     val radius = w * (0.12f + (i % 2) * 0.04f)
                     paint.shader = RadialGradient(
                         x, h * 0.72f, radius,
-                        intArrayOf(color and 0x00FFFFFF or (0xB0000000.toInt()), color and 0x00FFFFFF),
+                        intArrayOf(beamColor and 0x00FFFFFF or (0xB0000000.toInt()), beamColor and 0x00FFFFFF),
                         null, Shader.TileMode.CLAMP
                     )
                     canvas.drawOval(x - radius, h * 0.58f, x + radius, h * 0.86f, paint)

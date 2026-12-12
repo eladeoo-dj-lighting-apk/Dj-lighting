@@ -2,8 +2,10 @@
 
 DJ Lighting turns an Android phone into a simple party-light display. Choose
 colored dance-floor spots, sweeping beams, or a strobe; music sync uses the
-microphone to react to nearby music. The optional phone-flash strobe uses the
-rear camera light and follows detected beats while music sync is on.
+microphone to react to nearby music. Fullscreen beams include eight colors,
+per-beam random colors, a continuously cycling rainbow, and a manual
+single-flash control. The optional phone-flash strobe follows detected beats
+while music sync is on.
 
 The app visualizes the effects on the phone screen; it does not control
 external DMX, Bluetooth, or Wi-Fi lighting equipment. Music sync listens to
@@ -11,10 +13,10 @@ sound through the microphone rather than reading audio from other apps.
 
 ## Safety
 
-The camera-flash strobe is capped at four flashes per second. Flashing lights
-can trigger seizures or discomfort, including for people who have not
-previously experienced them. Use the flash only with care and stop it if
-anyone feels unwell.
+The camera-flash and on-screen strobe are capped at two flashes per second,
+including music-synced and manual flashes. Flashing lights can trigger seizures
+or discomfort, including for people who have not previously experienced them.
+Use the flash only with care and stop it if anyone feels unwell.
 
 ## Build
 
